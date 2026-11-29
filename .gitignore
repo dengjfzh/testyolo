@@ -1,0 +1,13 @@
+*~
+build/
+*.o
+.moc_*.cpp
+.autogen/
+debug/
+release/
+.qwen/
+.agent-shell/
+GPATH
+GRTAGS
+GTAGS
+media/
