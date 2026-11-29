@@ -9,9 +9,11 @@
 #include <QWidget>
 #include <QTimer>
 #include <QImage>
+#include <onnxruntime_cxx_api.h>
 
 // C++ 标准库
 #include <vector>
+#include <string>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -33,11 +35,16 @@ public:
     void setImage(const QImage &image);
     void clear();
 
+    // 设置目标检测结果（边界框）
+    void setDetectionBoxes(const std::vector<std::tuple<int, int, int, int>> &boxes);
+    void clearDetections();
+
 protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
     QImage m_image;
+    std::vector<std::tuple<int, int, int, int>> m_detectionBoxes; // (xmin, ymin, xmax, ymax)
 };
 
 class MainWindow : public QMainWindow {
@@ -57,6 +64,7 @@ private:
     void closeFile();
     AVFrame *decodeFrame();
     QImage frameToImage(const AVFrame *frame);
+    std::vector<std::tuple<int, int, int, int>> runInference(const QImage &image);
 
     QWidget *m_centralWidget;
     QVBoxLayout *m_layout;
@@ -82,6 +90,12 @@ private:
     bool m_isPaused;
     int64_t m_frameStartTime;
     int m_frameCount;
+
+    // ONNX Runtime 目标检测
+    Ort::Env m_env;
+    std::shared_ptr<Ort::Session> m_session;
+    std::vector<std::string> m_inputNames;
+    bool m_isModelLoaded = false;
 };
 
 #endif // MAINWINDOW_H

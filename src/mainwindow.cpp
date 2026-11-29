@@ -27,6 +27,19 @@ void VideoWidget::setImage(const QImage &image) {
 
 void VideoWidget::clear() {
     m_image = QImage();
+    clearDetections();
+    update();
+}
+
+void VideoWidget::setDetectionBoxes(const std::vector<std::tuple<int, int, int, int>> &boxes) {
+    m_detectionBoxes = boxes;
+    if (!m_detectionBoxes.empty()) {
+        update();
+    }
+}
+
+void VideoWidget::clearDetections() {
+    m_detectionBoxes.clear();
     update();
 }
 
@@ -34,11 +47,32 @@ void VideoWidget::paintEvent(QPaintEvent *event) {
     QWidget::paintEvent(event);
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
-    
+
     if (!m_image.isNull()) {
         QRect targetRect(0, 0, width(), height());
-        painter.drawImage(targetRect, m_image.scaled(targetRect.size(), 
+        painter.drawImage(targetRect, m_image.scaled(targetRect.size(),
                     Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    }
+
+    // 绘制检测到的边界框（红色）
+    if (!m_detectionBoxes.empty()) {
+        QPen pen(QColor(255, 0, 0), 2, Qt::SolidLine);
+        painter.setPen(pen);
+
+        for (const auto &box : m_detectionBoxes) {
+            int x = std::get<0>(box);
+            int y = std::get<1>(box);
+            int w = std::get<2>(box) - x;
+            int h = std::get<3>(box) - y;
+
+            QRect boxRect(x, y, w, h);
+            painter.drawRect(boxRect);
+
+            // 绘制类别标签（白色背景）
+            painter.setPen(QColor(0, 0, 0));
+            QString label = "detected"; // TODO: 从模型结果中获取类别
+            painter.drawText(x + 1, y - 2, label);
+        }
     }
 }
 
@@ -63,6 +97,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_isPaused(false)
     , m_frameStartTime(0)
     , m_frameCount(0)
+    , m_env(ORT_LOGGING_LEVEL_WARNING, "testyolo")
 {
     setWindowTitle("视频播放器");
     resize(800, 600);
@@ -118,6 +153,33 @@ MainWindow::MainWindow(QWidget *parent)
     
     // 初始化 FFmpeg
     avformat_network_init();
+
+    // 初始化 ONNX Runtime - 加载 YOLOX-S 目标检测模型
+    m_isModelLoaded = false;
+    try {
+        Ort::SessionOptions session_options;
+        session_options.SetIntraOpNumThreads(4);
+        std::string model_path = "yolox_s.onnx";
+        m_session = std::make_shared<Ort::Session>(m_env, model_path.c_str(), session_options);
+
+        // 获取输入和输出节点名称
+        auto input_names = m_session->GetInputNames();
+        auto output_names = m_session->GetOutputNames();
+
+        if (input_names.empty()) {
+            throw std::runtime_error("无法获取模型的输入节点");
+        }
+
+        // 保存第一个输入名称
+        m_inputNames = std::move(input_names);
+        m_isModelLoaded = true;
+        qWarning() << "ONNX Runtime 模型加载成功，输入节点数:" << m_inputNames.size();
+    } catch (const Ort::Exception& e) {
+        // 如果模型文件不存在或加载失败，不启动检测功能
+        qDebug() << "目标检测模型未加载（可选功能）:" << e.what();
+    } catch (const std::exception& e) {
+        qDebug() << "目标检测模型未加载（可选功能）:" << e.what();
+    }
 }
 
 MainWindow::~MainWindow() {
@@ -370,29 +432,176 @@ void MainWindow::onFrameTimer() {
     if (!m_isPlaying || m_isPaused) {
         return;
     }
-    
+
     AVFrame *frame = decodeFrame();
     if (frame) {
         QImage image = frameToImage(frame);
         if (!image.isNull()) {
             m_videoWidget->setImage(image);
+
+            // 调用 ONNX Runtime 进行目标检测推理
+            auto detections = runInference(image);
+            m_videoWidget->setDetectionBoxes(detections);
+
+            // 更新状态标签显示检测结果
+            if (!detections.empty()) {
+                m_statusLabel->setText(QString("播放中 - FPS: %1 - 检测到：%2 个目标")
+                    .arg(m_frameCount / 30)
+                    .arg(detections.size()));
+            } else if (m_isModelLoaded) {
+                int64_t currentTime = av_gettime_relative();
+                double elapsed = (currentTime - m_frameStartTime) / 1000000.0;
+                if (elapsed > 0) {
+                    double fps = m_frameCount / elapsed;
+                    m_statusLabel->setText(QString("播放中 - FPS: %1").arg(fps, 0, 'f', 1));
+                } else {
+                    m_statusLabel->setText("播放中");
+                }
+            }
         }
         av_frame_free(&frame);
         m_frameCount++;
-        
-        // 计算并显示帧率
+    } else if (m_isModelLoaded) {
         int64_t currentTime = av_gettime_relative();
         double elapsed = (currentTime - m_frameStartTime) / 1000000.0;
         if (elapsed > 0) {
             double fps = m_frameCount / elapsed;
             m_statusLabel->setText(QString("播放中 - FPS: %1").arg(fps, 0, 'f', 1));
+        } else {
+            m_statusLabel->setText("播放中");
         }
     } else {
-        // 播放结束
-        m_isPlaying = false;
-        m_isPaused = false;
-        m_frameTimer->stop();
-        m_playPauseButton->setText("播放");
-        m_statusLabel->setText("播放结束");
+        m_statusLabel->setText("就绪");
     }
 }
+
+// ONNX Runtime 目标检测推理 - 将图像预处理并运行推理，返回后处理后的边界框
+std::vector<std::tuple<int, int, int, int>> MainWindow::runInference(const QImage &image) {
+    if (!m_isModelLoaded || image.isNull()) {
+        return {};
+    }
+
+    try {
+        const int INPUT_SIZE = 640;
+        constexpr float PREPROCESS_SCALE = 1.0f / 255.0f;
+
+        // 获取模型的输入形状 [N, C, H, W]
+        auto inputTypeInfo = m_session->GetInputTypeInfo(0);
+        std::vector<int64_t> shapeVec = inputTypeInfo.GetTensorTypeAndShapeInfo().GetShape();
+
+        // 确定输入尺寸（使用实际图像尺寸的较小者）
+        int imgHeight = qMin(image.height(), INPUT_SIZE);
+        int imgWidth = qMin(image.width(), INPUT_SIZE);
+
+        // 修正动态维度（-1 表示自动推断）
+        if (shapeVec.size() >= 4) {
+            if (shapeVec[2] == -1) shapeVec[2] = imgHeight;
+            if (shapeVec[3] == -1) shapeVec[3] = imgWidth;
+        }
+
+        // 将 QImage 转换为 NCHW 格式的 float 张量（RGB）
+        int numPixels = imgWidth * imgHeight;
+        std::vector<float> inputData(shapeVec[0] * shapeVec[1] * shapeVec[2] * shapeVec[3]);
+
+        // HWC -> NCHW 格式转换，QImage 存储为 RGB（BGR 内存布局）
+        for (int c = 0; c < std::min(3, static_cast<int>(shapeVec[1])); ++c) {
+            for (int h = 0; h < imgHeight; ++h) {
+                for (int w = 0; w < imgWidth; ++w) {
+                    QRgb pixel = image.pixel(w, h);
+                    float scaleVal = PREPROCESS_SCALE;
+                    // QImage::Format_RGB32 实际是 BGR 内存布局，转换为 RGB
+                    if ( c == 0 ) {
+                        inputData[c * numPixels + h * imgWidth + w] = qRed(pixel) * scaleVal;
+                    } else if ( c == 1 ) {
+                        inputData[c * numPixels + h * imgWidth + w] = qGreen(pixel) * scaleVal;
+                    } else if ( c == 2 ) {
+                        inputData[c * numPixels + h * imgWidth + w] = qBlue(pixel) * scaleVal;
+                    }
+                }
+            }
+        }
+
+        // 获取输入节点名称（ONNX Runtime C++ API v2 的简化方式）
+        auto inputNamesVec = m_session->GetInputNames();
+        auto outputNamesVec = m_session->GetOutputNames();
+
+        // 使用 CreateTensor 需要提供完整的张量信息（包括 MemoryInfo）
+        // OrtArenaCfg{} 是默认构造，OrtArenaCfg{0} 已过时
+        Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        
+        // Ort::Value::CreateTensor 需要指针类型的 data 参数，shape 也需要是指针
+        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(memoryInfo, inputData.data(), inputData.size(), shapeVec.data(), shapeVec.size());
+
+        // 运行推理
+        const char *input_names[] = {inputNamesVec[0].c_str()};
+        const char *output_names[] = {outputNamesVec[0].c_str()};
+        auto output_tensors = m_session->Run(
+            Ort::RunOptions{},
+            input_names, &input_tensor, 1,
+            output_names, 1
+        );
+
+        // 解析输出张量获取检测结果
+        std::vector<std::tuple<int, int, int, int>> boxes;
+        float confThreshold = 0.3f;
+        if ( output_tensors.empty() ) {
+            qWarning() << "Ort::Session::Run return empty result!";
+            return {};
+        }
+        auto& output_tensor = output_tensors[0];
+        std::vector<int64_t> out_shape = output_tensor.GetTensorTypeAndShapeInfo().GetShape();
+        if ( out_shape.size() != 3 || out_shape[0] != 1 || out_shape[1] != 8400 || out_shape[2] != 85 ) {
+            qWarning() << "Unexpected shape: [" << out_shape << "], expect [1,8400,85]";
+            return {};
+        }
+        const float *out_buf = output_tensor.GetTensorData<float>();
+        if ( !out_buf ) {
+            qWarning() << "Can not get tensor data!";
+            return {};
+        }
+
+        //
+        for ( int i = 0; i < out_shape[1]; i++ ) {
+            const float *row = out_buf + out_shape[2]*i;
+            float cx = row[0], cy = row[1], w = row[2], h = row[3];
+            float objectness = row[4];
+            // find class with max score
+            float class_score_max = 0.0f;
+            int class_id = -1;
+            for ( int c = 0; c < (out_shape[2]-5); c++ ) {
+                float class_score = row[5+c];
+                if ( class_score > class_score_max ) {
+                    class_score_max = class_score;
+                    class_id = c;
+                }
+            }
+            float confidence = objectness * class_score_max;
+            //
+            if ( confidence < confThreshold )
+                continue;
+            int x1 = static_cast<int>(cx - w / 2.0f);
+            int y1 = static_cast<int>(cy - h / 2.0f);
+            int x2 = static_cast<int>(cx + w / 2.0f);
+            int y2 = static_cast<int>(cy + h / 2.0f);
+            x1 = qBound(0, x1, imgWidth - 1);
+            y1 = qBound(0, y1, imgHeight - 1);
+            x2 = qBound(x1, x2, imgWidth -1);
+            y2 = qBound(y1, y2, imgHeight - 1);
+            if ( x1 > x2 || y1 > y2 )
+                continue;
+            boxes.emplace_back(x1, y1, x2, y2);
+        }
+
+        qDebug() << "检测到 " << boxes.size() << " 个物体";
+        return boxes;
+
+    } catch (const Ort::Exception& e) {
+        qWarning() << "ONNX Runtime 推理错误:" << e.what();
+        return {};
+    } catch (const std::exception& e) {
+        qWarning() << "ONNX Runtime 推理错误:" << e.what();
+        return {};
+    }
+}
+
+

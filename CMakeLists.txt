@@ -20,6 +20,10 @@ pkg_check_modules(FFmpeg REQUIRED IMPORTED_TARGET
     libswresample
 )
 
+# 查找 ONNX Runtime 组件
+find_package(onnxruntime REQUIRED)
+
+
 # 定义可执行文件
 add_executable(${PROJECT_NAME}
     src/main.cpp
@@ -37,6 +41,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 
 # 链接 FFmpeg 库（使用 IMPORTED_TARGET）
 target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FFmpeg)
+
+# 链接 ONNX Runtime 库
+target_link_libraries(${PROJECT_NAME} PRIVATE onnxruntime::onnxruntime)
+
 
 # 关闭优化并添加调试符号（便于调试）
 target_compile_options(${PROJECT_NAME} PRIVATE -O0 -g3 -DDEBUG)
