@@ -91,6 +91,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_formatContext(nullptr)
     , m_codecContext(nullptr)
     , m_swsContext(nullptr)
+    , m_inferSws(nullptr)
     , m_videoStreamIndex(-1)
     , m_frameTimer(nullptr)
     , m_isPlaying(false)
@@ -98,6 +99,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_frameStartTime(0)
     , m_frameCount(0)
     , m_env(ORT_LOGGING_LEVEL_WARNING, "testyolo")
+    , m_scale(1.0)
 {
     setWindowTitle("视频播放器");
     resize(800, 600);
@@ -165,15 +167,33 @@ MainWindow::MainWindow(QWidget *parent)
         // 获取输入和输出节点名称
         auto input_names = m_session->GetInputNames();
         auto output_names = m_session->GetOutputNames();
-
-        if (input_names.empty()) {
+        if (input_names.empty())
             throw std::runtime_error("无法获取模型的输入节点");
-        }
+        if (output_names.empty())
+            throw std::runtime_error("无法获取模型的输出节点");
+        m_inName  = input_names[0];
+        m_outName = output_names[0];
+        qDebug() << "输入节点：[" << input_names << "]";
+        qDebug() << "输出节点：[" << output_names << "]";
 
-        // 保存第一个输入名称
-        m_inputNames = std::move(input_names);
+        // 获取模型的输入形状 [N, C, H, W]
+        ONNXTensorElementDataType inType = m_session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType();
+        qDebug() << "输入数据类型： " << static_cast<int>(inType);
+        //if ( ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT != inType )
+        //    throw std::runtime_error("现在只支持float类型的输入");
+        m_inShape  = m_session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        m_outShape = m_session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        qDebug() << "输入形状： [" << m_inShape << "]";
+        qDebug() << "输出形状： [" << m_outShape << "]";
+        if ( m_inShape.size() != 4 || m_inShape[1] != 3 ||
+             m_inShape[2] < 0 || m_inShape[3] < 0 )
+            throw std::runtime_error("不支持的输入形状");
+        if ( m_outShape.size() != 3 )
+            throw std::runtime_error("不支持的输出形状");
+        
+        // 模型加载成功
         m_isModelLoaded = true;
-        qWarning() << "ONNX Runtime 模型加载成功，输入节点数:" << m_inputNames.size();
+        qWarning() << "ONNX Runtime 模型加载成功，输入节点数:" << input_names.size();
     } catch (const Ort::Exception& e) {
         // 如果模型文件不存在或加载失败，不启动检测功能
         qDebug() << "目标检测模型未加载（可选功能）:" << e.what();
@@ -287,6 +307,19 @@ bool MainWindow::openFile(const QString &path) {
         closeFile();
         return false;
     }
+
+    // 创建推理图像输入缩放上下文
+    m_scale = std::min(static_cast<double>(m_inShape[2]) / m_codecContext->width,
+                       static_cast<double>(m_inShape[3]) / m_codecContext->height);
+    m_inferSwsSize.first  = static_cast<int>(m_codecContext->width  * m_scale);
+    m_inferSwsSize.second = static_cast<int>(m_codecContext->height * m_scale);
+    qDebug() << "m_inferSwsSize: {" << m_inferSwsSize.first << "," << m_inferSwsSize.second << "}";
+    m_inferSws = sws_getContext(
+        m_codecContext->width, m_codecContext->height, m_codecContext->pix_fmt,
+        m_inferSwsSize.first, m_inferSwsSize.second, AV_PIX_FMT_BGRA,
+        SWS_BILINEAR, nullptr, nullptr, nullptr
+    );
+    
     
     // 更新 UI
     m_statusLabel->setText(QString("已加载：%1x%2 - %3")
@@ -440,7 +473,7 @@ void MainWindow::onFrameTimer() {
             m_videoWidget->setImage(image);
 
             // 调用 ONNX Runtime 进行目标检测推理
-            auto detections = runInference(image);
+            auto detections = runInference(frame);
             m_videoWidget->setDetectionBoxes(detections);
 
             // 更新状态标签显示检测结果
@@ -476,65 +509,49 @@ void MainWindow::onFrameTimer() {
 }
 
 // ONNX Runtime 目标检测推理 - 将图像预处理并运行推理，返回后处理后的边界框
-std::vector<std::tuple<int, int, int, int>> MainWindow::runInference(const QImage &image) {
-    if (!m_isModelLoaded || image.isNull()) {
+std::vector<std::tuple<int, int, int, int>>
+MainWindow::runInference(AVFrame *frame)
+{
+    if ( !m_isModelLoaded ) {
         return {};
     }
 
     try {
-        const int INPUT_SIZE = 640;
-        constexpr float PREPROCESS_SCALE = 1.0f / 255.0f;
 
-        // 获取模型的输入形状 [N, C, H, W]
-        auto inputTypeInfo = m_session->GetInputTypeInfo(0);
-        std::vector<int64_t> shapeVec = inputTypeInfo.GetTensorTypeAndShapeInfo().GetShape();
-
-        // 确定输入尺寸（使用实际图像尺寸的较小者）
-        int imgHeight = qMin(image.height(), INPUT_SIZE);
-        int imgWidth = qMin(image.width(), INPUT_SIZE);
-
-        // 修正动态维度（-1 表示自动推断）
-        if (shapeVec.size() >= 4) {
-            if (shapeVec[2] == -1) shapeVec[2] = imgHeight;
-            if (shapeVec[3] == -1) shapeVec[3] = imgWidth;
+        // 先进行缩放，以适应输入形状
+        int width  = m_inferSwsSize.first;
+        int height = m_inferSwsSize.second;
+        // 使用 std::unique_ptr 自动管理缓冲区内存，避免内存泄漏
+        auto buffer = std::make_unique<uint8_t[]>(width * height * 4);
+        uint8_t *rgbPointers[1] = {buffer.get()};
+        int dstStride[1] = {(int)(width * 4)};
+        // 转换帧格式：YUV -> RGB
+        int ret = sws_scale(m_inferSws, frame->data, frame->linesize, 0, height,
+                            rgbPointers, dstStride);
+        if (ret < 0) {
+            qWarning() << "call sws_scale failed! ret=" << ret;
+            return {};
         }
 
-        // 将 QImage 转换为 NCHW 格式的 float 张量（RGB）
-        int numPixels = imgWidth * imgHeight;
-        std::vector<float> inputData(shapeVec[0] * shapeVec[1] * shapeVec[2] * shapeVec[3]);
-
-        // HWC -> NCHW 格式转换，QImage 存储为 RGB（BGR 内存布局）
-        for (int c = 0; c < std::min(3, static_cast<int>(shapeVec[1])); ++c) {
-            for (int h = 0; h < imgHeight; ++h) {
-                for (int w = 0; w < imgWidth; ++w) {
-                    QRgb pixel = image.pixel(w, h);
-                    float scaleVal = PREPROCESS_SCALE;
-                    // QImage::Format_RGB32 实际是 BGR 内存布局，转换为 RGB
-                    if ( c == 0 ) {
-                        inputData[c * numPixels + h * imgWidth + w] = qRed(pixel) * scaleVal;
-                    } else if ( c == 1 ) {
-                        inputData[c * numPixels + h * imgWidth + w] = qGreen(pixel) * scaleVal;
-                    } else if ( c == 2 ) {
-                        inputData[c * numPixels + h * imgWidth + w] = qBlue(pixel) * scaleVal;
-                    }
-                }
+        // 然后将像素转换成float格式，并填充灰边（保持长宽比）
+        size_t numPixels = m_inShape[2] * m_inShape[3];
+        std::vector<float> inputData(m_inShape[0] * m_inShape[1] * numPixels);
+        for ( int h = 0; h < m_inShape[3]; h++ ) {
+            for ( int w = 0; w < m_inShape[2]; w++ ) {
+                uint8_t *bgra = buffer.get() + (width * 4) * h + (w * 4);
+                inputData[numPixels*0 + m_inShape[2]*h + w] = bgra[0] / 255.0f;
+                inputData[numPixels*1 + m_inShape[2]*h + w] = bgra[1] / 255.0f;
+                inputData[numPixels*2 + m_inShape[2]*h + w] = bgra[2] / 255.0f;
             }
         }
 
-        // 获取输入节点名称（ONNX Runtime C++ API v2 的简化方式）
-        auto inputNamesVec = m_session->GetInputNames();
-        auto outputNamesVec = m_session->GetOutputNames();
-
-        // 使用 CreateTensor 需要提供完整的张量信息（包括 MemoryInfo）
-        // OrtArenaCfg{} 是默认构造，OrtArenaCfg{0} 已过时
+        // 创建输入tensor
         Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        
-        // Ort::Value::CreateTensor 需要指针类型的 data 参数，shape 也需要是指针
-        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(memoryInfo, inputData.data(), inputData.size(), shapeVec.data(), shapeVec.size());
+        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(memoryInfo, inputData.data(), inputData.size(), m_inShape.data(), m_inShape.size());
 
         // 运行推理
-        const char *input_names[] = {inputNamesVec[0].c_str()};
-        const char *output_names[] = {outputNamesVec[0].c_str()};
+        const char *input_names[] = {m_inName.c_str()};
+        const char *output_names[] = {m_outName.c_str()};
         auto output_tensors = m_session->Run(
             Ort::RunOptions{},
             input_names, &input_tensor, 1,
@@ -579,14 +596,14 @@ std::vector<std::tuple<int, int, int, int>> MainWindow::runInference(const QImag
             //
             if ( confidence < confThreshold )
                 continue;
-            int x1 = static_cast<int>(cx - w / 2.0f);
-            int y1 = static_cast<int>(cy - h / 2.0f);
-            int x2 = static_cast<int>(cx + w / 2.0f);
-            int y2 = static_cast<int>(cy + h / 2.0f);
-            x1 = qBound(0, x1, imgWidth - 1);
-            y1 = qBound(0, y1, imgHeight - 1);
-            x2 = qBound(x1, x2, imgWidth -1);
-            y2 = qBound(y1, y2, imgHeight - 1);
+            int x1 = static_cast<int>((cx - w / 2.0f) * m_scale);
+            int y1 = static_cast<int>((cy - h / 2.0f) * m_scale);
+            int x2 = static_cast<int>((cx + w / 2.0f) * m_scale);
+            int y2 = static_cast<int>((cy + h / 2.0f) * m_scale);
+            x1 = qBound(0, x1, m_codecContext->width - 1);
+            y1 = qBound(0, y1, m_codecContext->height - 1);
+            x2 = qBound(x1, x2, m_codecContext->width -1);
+            y2 = qBound(y1, y2, m_codecContext->height - 1);
             if ( x1 > x2 || y1 > y2 )
                 continue;
             boxes.emplace_back(x1, y1, x2, y2);

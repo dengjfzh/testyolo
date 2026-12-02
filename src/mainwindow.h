@@ -64,7 +64,7 @@ private:
     void closeFile();
     AVFrame *decodeFrame();
     QImage frameToImage(const AVFrame *frame);
-    std::vector<std::tuple<int, int, int, int>> runInference(const QImage &image);
+    std::vector<std::tuple<int, int, int, int>> runInference(AVFrame *frame);
 
     QWidget *m_centralWidget;
     QVBoxLayout *m_layout;
@@ -81,8 +81,9 @@ private:
     // FFmpeg 上下文
     AVFormatContext *m_formatContext;
     AVCodecContext *m_codecContext;
-    SwsContext *m_swsContext;
+    SwsContext *m_swsContext, *m_inferSws;
     int m_videoStreamIndex;
+    std::pair<int,int> m_inferSwsSize;
     
     // 播放控制
     QTimer *m_frameTimer;
@@ -94,8 +95,10 @@ private:
     // ONNX Runtime 目标检测
     Ort::Env m_env;
     std::shared_ptr<Ort::Session> m_session;
-    std::vector<std::string> m_inputNames;
     bool m_isModelLoaded = false;
+    double m_scale;
+    std::vector<int64_t> m_inShape, m_outShape;
+    std::string m_inName, m_outName;
 };
 
 #endif // MAINWINDOW_H
