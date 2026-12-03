@@ -50,26 +50,47 @@ void VideoWidget::paintEvent(QPaintEvent *event) {
     painter.setRenderHint(QPainter::Antialiasing);
 
     if (!m_image.isNull()) {
-        QRect targetRect(0, 0, width(), height());
+        // 计算图像在 widget 中的实际显示区域（保持宽高比居中）
+        QSize widgetSize = size();
+        QSize imageSize = m_image.size();
+        
+        // 计算缩放比例
+        double scale = std::min(static_cast<double>(widgetSize.width()) / imageSize.width(),
+                               static_cast<double>(widgetSize.height()) / imageSize.height());
+        
+        int scaledWidth = static_cast<int>(imageSize.width() * scale);
+        int scaledHeight = static_cast<int>(imageSize.height() * scale);
+        
+        // 计算居中位置
+        int x = (widgetSize.width() - scaledWidth) / 2;
+        int y = (widgetSize.height() - scaledHeight) / 2;
+        
+        QRect targetRect(x, y, scaledWidth, scaledHeight);
         painter.drawImage(targetRect, m_image.scaled(targetRect.size(),
                     Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    }
-
-    // 绘制检测到的边界框（红色）
-    if (!m_detectionBoxes.empty()) {
-        QPen pen(QColor(255, 0, 0), 2, Qt::SolidLine);
-        painter.setPen(pen);
-
-        for (const auto &box : m_detectionBoxes) {
-            QRect boxRect(box.x, box.y, box.w, box.h);
+        
+        // 绘制检测到的边界框（红色）
+        if (!m_detectionBoxes.empty()) {
+            QPen pen(QColor(255, 0, 0), 2, Qt::SolidLine);
             painter.setPen(pen);
-            painter.drawRect(boxRect);
 
-            // 绘制类别标签（白色背景）
-            painter.setPen(QColor(255, 255, 255));
-            std::ostringstream oss;
-            oss << "[" << box.type << "] " << box.confidence;
-            painter.drawText(box.x + 1, box.y - 2, QString::fromStdString(oss.str()));
+            for (const auto &box : m_detectionBoxes) {
+                // 将检测框坐标从视频空间转换到 widget 空间
+                int widgetX = x + static_cast<int>(box.x * scale);
+                int widgetY = y + static_cast<int>(box.y * scale);
+                int widgetW = static_cast<int>(box.w * scale);
+                int widgetH = static_cast<int>(box.h * scale);
+                
+                QRect boxRect(widgetX, widgetY, widgetW, widgetH);
+                painter.setPen(pen);
+                painter.drawRect(boxRect);
+
+                // 绘制类别标签（白色背景）
+                painter.setPen(QColor(255, 255, 255));
+                std::ostringstream oss;
+                oss << "[" << box.type << "] " << box.confidence;
+                painter.drawText(widgetX + 1, widgetY - 2, QString::fromStdString(oss.str()));
+            }
         }
     }
 }
@@ -311,7 +332,6 @@ bool MainWindow::openFile(const QString &path) {
                        static_cast<double>(m_inShape[3]) / m_codecContext->height);
     m_inferSwsSize.first  = static_cast<int>(m_codecContext->width  * m_scale);
     m_inferSwsSize.second = static_cast<int>(m_codecContext->height * m_scale);
-    qDebug() << "m_inferSwsSize: {" << m_inferSwsSize.first << "," << m_inferSwsSize.second << "}";
     m_inferSws = sws_getContext(
         m_codecContext->width, m_codecContext->height, m_codecContext->pix_fmt,
         m_inferSwsSize.first, m_inferSwsSize.second, AV_PIX_FMT_BGRA,
@@ -555,20 +575,29 @@ MainWindow::runInference(AVFrame *frame)
         // 然后将像素转换成float格式，并填充灰边（保持长宽比）
         size_t numPixels = m_inShape[2] * m_inShape[3];
         std::vector<float> inputData(m_inShape[0] * m_inShape[1] * numPixels);
-        for ( int h = 0; h < m_inShape[3]; h++ ) {
-            for ( int w = 0; w < m_inShape[2]; w++ ) {
-                if ( w < m_inferSwsSize.first || h < m_inferSwsSize.second ) {
+        for ( int h = 0; h < m_inShape[2]; h++ ) {
+            for ( int w = 0; w < m_inShape[3]; w++ ) {
+                if ( w < m_inferSwsSize.first && h < m_inferSwsSize.second ) {
                     uint8_t *bgra = buffer.get() + (width * 4) * h + (w * 4);
-                    inputData[numPixels*0 + m_inShape[2]*h + w] = static_cast<float>(bgra[0]);
-                    inputData[numPixels*1 + m_inShape[2]*h + w] = static_cast<float>(bgra[1]);
-                    inputData[numPixels*2 + m_inShape[2]*h + w] = static_cast<float>(bgra[2]);
+                    inputData[numPixels*0 + m_inShape[3]*h + w] = static_cast<float>(bgra[0]);
+                    inputData[numPixels*1 + m_inShape[3]*h + w] = static_cast<float>(bgra[1]);
+                    inputData[numPixels*2 + m_inShape[3]*h + w] = static_cast<float>(bgra[2]);
                 } else {
-                    inputData[numPixels*0 + m_inShape[2]*h + w] = 114.0f;
-                    inputData[numPixels*1 + m_inShape[2]*h + w] = 114.0f;
-                    inputData[numPixels*2 + m_inShape[2]*h + w] = 114.0f;
+                    inputData[numPixels*0 + m_inShape[3]*h + w] = 114.0f;
+                    inputData[numPixels*1 + m_inShape[3]*h + w] = 114.0f;
+                    inputData[numPixels*2 + m_inShape[3]*h + w] = 114.0f;
                 }
             }
         }
+        // test
+        if ( false ) {
+            static uint32_t idx = 0;
+            std::ostringstream oss;
+            oss << "infer_" << m_inShape[3] << "x" << m_inShape[2] << "_" << ++idx << ".f32";
+            std::ofstream(oss.str(), std::ios::binary)
+                    .write(reinterpret_cast<const char*>(inputData.data()), inputData.size()*4);
+        }
+        // test end
 
         // 创建输入tensor
         Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -601,6 +630,18 @@ MainWindow::runInference(AVFrame *frame)
             qWarning() << "Can not get tensor data!";
             return {};
         }
+
+        // test: save output tensor
+        if ( false ) {
+            static uint32_t idx = 0;
+            std::ostringstream oss;
+            oss << "output_" << ++idx << ".f32";
+            std::ofstream(oss.str(), std::ios::binary)
+                    .write(reinterpret_cast<const char*>(out_buf), out_shape[1] * out_shape[2] * 4);
+            // Also save detection boxes for verification
+            qDebug() << "Output tensor saved to" << oss.str().c_str();
+        }
+        // test end
 
         // 三个尺度的 stride 与网格尺寸
         const int   strides[3] = {8, 16, 32};
