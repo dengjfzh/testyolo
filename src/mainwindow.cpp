@@ -7,6 +7,7 @@
 #include <QNetworkReply>
 #include <QBuffer>
 #include <chrono>
+#include <cmath>
 
 // VideoWidget 实现
 VideoWidget::VideoWidget(QWidget *parent) : QWidget(parent) {
@@ -31,7 +32,7 @@ void VideoWidget::clear() {
     update();
 }
 
-void VideoWidget::setDetectionBoxes(const std::vector<std::tuple<int, int, int, int>> &boxes) {
+void VideoWidget::setDetectionBoxes(const std::vector<Target> &boxes) {
     m_detectionBoxes = boxes;
     if (!m_detectionBoxes.empty()) {
         update();
@@ -60,18 +61,15 @@ void VideoWidget::paintEvent(QPaintEvent *event) {
         painter.setPen(pen);
 
         for (const auto &box : m_detectionBoxes) {
-            int x = std::get<0>(box);
-            int y = std::get<1>(box);
-            int w = std::get<2>(box) - x;
-            int h = std::get<3>(box) - y;
-
-            QRect boxRect(x, y, w, h);
+            QRect boxRect(box.x, box.y, box.w, box.h);
+            painter.setPen(pen);
             painter.drawRect(boxRect);
 
             // 绘制类别标签（白色背景）
-            painter.setPen(QColor(0, 0, 0));
-            QString label = "detected"; // TODO: 从模型结果中获取类别
-            painter.drawText(x + 1, y - 2, label);
+            painter.setPen(QColor(255, 255, 255));
+            std::ostringstream oss;
+            oss << "[" << box.type << "] " << box.confidence;
+            painter.drawText(box.x + 1, box.y - 2, QString::fromStdString(oss.str()));
         }
     }
 }
@@ -508,8 +506,20 @@ void MainWindow::onFrameTimer() {
     }
 }
 
+
+inline float sigmoid(float x) noexcept {
+    // 分支处理，避免 exp() 溢出
+    if (x >= 0.0f) {
+        const float e = std::exp(-x);   // x>=0 时 -x<=0，exp 结果在 (0,1]
+        return 1.0f / (1.0f + e);
+    } else {
+        const float e = std::exp(x);    // x<0 时 x<0，exp 结果在 (0,1)
+        return e / (1.0f + e);
+    }
+}
+
 // ONNX Runtime 目标检测推理 - 将图像预处理并运行推理，返回后处理后的边界框
-std::vector<std::tuple<int, int, int, int>>
+std::vector<Target>
 MainWindow::runInference(AVFrame *frame)
 {
     if ( !m_isModelLoaded ) {
@@ -526,22 +536,37 @@ MainWindow::runInference(AVFrame *frame)
         uint8_t *rgbPointers[1] = {buffer.get()};
         int dstStride[1] = {(int)(width * 4)};
         // 转换帧格式：YUV -> RGB
-        int ret = sws_scale(m_inferSws, frame->data, frame->linesize, 0, height,
+        int ret = sws_scale(m_inferSws, frame->data, frame->linesize, 0, m_codecContext->height,
                             rgbPointers, dstStride);
         if (ret < 0) {
             qWarning() << "call sws_scale failed! ret=" << ret;
             return {};
         }
+        // test
+        if ( false ) {
+            static uint32_t idx = 0;
+            std::ostringstream oss;
+            oss << "infer_" << width << "x" << height << "_" << ++idx << ".rgba";
+            std::ofstream(oss.str(), std::ios::binary)
+                    .write(reinterpret_cast<const char*>(buffer.get()), width*height*4);
+        }
+        // test end
 
         // 然后将像素转换成float格式，并填充灰边（保持长宽比）
         size_t numPixels = m_inShape[2] * m_inShape[3];
         std::vector<float> inputData(m_inShape[0] * m_inShape[1] * numPixels);
         for ( int h = 0; h < m_inShape[3]; h++ ) {
             for ( int w = 0; w < m_inShape[2]; w++ ) {
-                uint8_t *bgra = buffer.get() + (width * 4) * h + (w * 4);
-                inputData[numPixels*0 + m_inShape[2]*h + w] = bgra[0] / 255.0f;
-                inputData[numPixels*1 + m_inShape[2]*h + w] = bgra[1] / 255.0f;
-                inputData[numPixels*2 + m_inShape[2]*h + w] = bgra[2] / 255.0f;
+                if ( w < m_inferSwsSize.first || h < m_inferSwsSize.second ) {
+                    uint8_t *bgra = buffer.get() + (width * 4) * h + (w * 4);
+                    inputData[numPixels*0 + m_inShape[2]*h + w] = static_cast<float>(bgra[0]);
+                    inputData[numPixels*1 + m_inShape[2]*h + w] = static_cast<float>(bgra[1]);
+                    inputData[numPixels*2 + m_inShape[2]*h + w] = static_cast<float>(bgra[2]);
+                } else {
+                    inputData[numPixels*0 + m_inShape[2]*h + w] = 114.0f;
+                    inputData[numPixels*1 + m_inShape[2]*h + w] = 114.0f;
+                    inputData[numPixels*2 + m_inShape[2]*h + w] = 114.0f;
+                }
             }
         }
 
@@ -559,8 +584,8 @@ MainWindow::runInference(AVFrame *frame)
         );
 
         // 解析输出张量获取检测结果
-        std::vector<std::tuple<int, int, int, int>> boxes;
-        float confThreshold = 0.3f;
+        std::vector<Target> boxes;
+        float confThreshold = 0.45f;
         if ( output_tensors.empty() ) {
             qWarning() << "Ort::Session::Run return empty result!";
             return {};
@@ -577,38 +602,51 @@ MainWindow::runInference(AVFrame *frame)
             return {};
         }
 
-        //
-        for ( int i = 0; i < out_shape[1]; i++ ) {
-            const float *row = out_buf + out_shape[2]*i;
-            float cx = row[0], cy = row[1], w = row[2], h = row[3];
-            float objectness = row[4];
-            // find class with max score
-            float class_score_max = 0.0f;
-            int class_id = -1;
-            for ( int c = 0; c < (out_shape[2]-5); c++ ) {
-                float class_score = row[5+c];
-                if ( class_score > class_score_max ) {
-                    class_score_max = class_score;
-                    class_id = c;
-                }
-            }
-            float confidence = objectness * class_score_max;
-            //
-            if ( confidence < confThreshold )
-                continue;
-            int x1 = static_cast<int>((cx - w / 2.0f) * m_scale);
-            int y1 = static_cast<int>((cy - h / 2.0f) * m_scale);
-            int x2 = static_cast<int>((cx + w / 2.0f) * m_scale);
-            int y2 = static_cast<int>((cy + h / 2.0f) * m_scale);
-            x1 = qBound(0, x1, m_codecContext->width - 1);
-            y1 = qBound(0, y1, m_codecContext->height - 1);
-            x2 = qBound(x1, x2, m_codecContext->width -1);
-            y2 = qBound(y1, y2, m_codecContext->height - 1);
-            if ( x1 > x2 || y1 > y2 )
-                continue;
-            boxes.emplace_back(x1, y1, x2, y2);
+        // 三个尺度的 stride 与网格尺寸
+        const int   strides[3] = {8, 16, 32};
+        int grid_w[3], grid_h[3], area[3];
+        for (int k = 0; k < 3; ++k) {
+            grid_w[k] = m_inShape[3] / strides[k];
+            grid_h[k] = m_inShape[2] / strides[k];
+            area[k]   = grid_w[k] * grid_h[k];   // 640: 6400, 1600, 400
         }
-
+        for ( int k = 0, off = 0; k < 3; off+=area[k++] ) {
+            for ( int i = 0; (off + i) < out_shape[1] && i < area[k]; i++ ) {
+                const float *row = out_buf + out_shape[2]*(off+i);
+                int gy = i / grid_w[k];
+                int gx = i % grid_w[k];
+                float cx = (row[0] + gx) * strides[k];
+                float cy = (row[1] + gy) * strides[k];
+                float w = std::exp(row[2]) * strides[k];
+                float h = std::exp(row[3]) * strides[k];
+                float objectness = sigmoid(row[4]);
+                // find class with max score
+                float class_score_max = 0.0f;
+                int class_id = -1;
+                for ( int c = 0; c < (out_shape[2]-5); c++ ) {
+                    float class_score = sigmoid(row[5+c]);
+                    if ( class_score > class_score_max ) {
+                        class_score_max = class_score;
+                        class_id = c;
+                    }
+                }
+                float confidence = objectness * class_score_max;
+                //
+                if ( confidence < confThreshold )
+                    continue;
+                int x1 = static_cast<int>((cx - w / 2.0f) / m_scale);
+                int y1 = static_cast<int>((cy - h / 2.0f) / m_scale);
+                int x2 = static_cast<int>((cx + w / 2.0f) / m_scale);
+                int y2 = static_cast<int>((cy + h / 2.0f) / m_scale);
+                x1 = qBound(0, x1, m_codecContext->width - 1);
+                y1 = qBound(0, y1, m_codecContext->height - 1);
+                x2 = qBound(x1, x2, m_codecContext->width -1);
+                y2 = qBound(y1, y2, m_codecContext->height - 1);
+                if ( x1 > x2 || y1 > y2 )
+                    continue;
+                boxes.emplace_back(Target{x1, y1, x2-x1, y2-1, class_id, confidence});
+            }
+        }
         qDebug() << "检测到 " << boxes.size() << " 个物体";
         return boxes;
 

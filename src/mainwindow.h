@@ -14,6 +14,9 @@
 // C++ 标准库
 #include <vector>
 #include <string>
+using namespace std::string_literals;
+#include <sstream>
+#include <fstream>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -24,6 +27,12 @@ extern "C" {
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 }
+
+struct Target {
+    int x, y, w, h;
+    int type;
+    float confidence;
+};
 
 class VideoWidget : public QWidget {
     Q_OBJECT
@@ -36,7 +45,7 @@ public:
     void clear();
 
     // 设置目标检测结果（边界框）
-    void setDetectionBoxes(const std::vector<std::tuple<int, int, int, int>> &boxes);
+    void setDetectionBoxes(const std::vector<Target> &boxes);
     void clearDetections();
 
 protected:
@@ -44,7 +53,7 @@ protected:
 
 private:
     QImage m_image;
-    std::vector<std::tuple<int, int, int, int>> m_detectionBoxes; // (xmin, ymin, xmax, ymax)
+    std::vector<Target> m_detectionBoxes;
 };
 
 class MainWindow : public QMainWindow {
@@ -64,7 +73,7 @@ private:
     void closeFile();
     AVFrame *decodeFrame();
     QImage frameToImage(const AVFrame *frame);
-    std::vector<std::tuple<int, int, int, int>> runInference(AVFrame *frame);
+    std::vector<Target> runInference(AVFrame *frame);
 
     QWidget *m_centralWidget;
     QVBoxLayout *m_layout;
