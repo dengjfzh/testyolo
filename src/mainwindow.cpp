@@ -685,7 +685,7 @@ MainWindow::runInference(AVFrame *frame)
                 y2 = qBound(y1, y2, m_codecContext->height - 1);
                 if ( x1 > x2 || y1 > y2 )
                     continue;
-                boxes.emplace_back(Target{x1, y1, x2-x1, y2-1, class_id, confidence});
+                boxes.emplace_back(Target{x1, y1, x2-x1, y2-y1, class_id, confidence});
             }
         }
         qDebug() << "检测到 " << boxes.size() << " 个物体";
