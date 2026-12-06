@@ -10,6 +10,90 @@
 #include <cmath>
 
 
+static const std::vector<std::string> COCO_CLASSES = {
+    "person",
+    "bicycle",
+    "car",
+    "motorcycle",
+    "airplane",
+    "bus",
+    "train",
+    "truck",
+    "boat",
+    "traffic light",
+    "fire hydrant",
+    "stop sign",
+    "parking meter",
+    "bench",
+    "bird",
+    "cat",
+    "dog",
+    "horse",
+    "sheep",
+    "cow",
+    "elephant",
+    "bear",
+    "zebra",
+    "giraffe",
+    "backpack",
+    "umbrella",
+    "handbag",
+    "tie",
+    "suitcase",
+    "frisbee",
+    "skis",
+    "snowboard",
+    "sports ball",
+    "kite",
+    "baseball bat",
+    "baseball glove",
+    "skateboard",
+    "surfboard",
+    "tennis racket",
+    "bottle",
+    "wine glass",
+    "cup",
+    "fork",
+    "knife",
+    "spoon",
+    "bowl",
+    "banana",
+    "apple",
+    "sandwich",
+    "orange",
+    "broccoli",
+    "carrot",
+    "hot dog",
+    "pizza",
+    "donut",
+    "cake",
+    "chair",
+    "couch",
+    "potted plant",
+    "bed",
+    "dining table",
+    "toilet",
+    "tv",
+    "laptop",
+    "mouse",
+    "remote",
+    "keyboard",
+    "cell phone",
+    "microwave",
+    "oven",
+    "toaster",
+    "sink",
+    "refrigerator",
+    "book",
+    "clock",
+    "vase",
+    "scissors",
+    "teddy bear",
+    "hair drier",
+    "toothbrush",
+};
+
+
 // NMS
 inline float iou(const Target& a, const Target& b)
 {
@@ -165,7 +249,9 @@ void VideoWidget::paintEvent(QPaintEvent *event) {
                 // 绘制类别标签（白色背景）
                 painter.setPen(QColor(255, 255, 255));
                 std::ostringstream oss;
-                oss << std::fixed << std::setprecision(2) << "[" << box.type << "] " << box.confidence << "/" << box.objectness << "/" << box.classscore;
+                std::string classname = (box.type>=0 && box.type<COCO_CLASSES.size()) ? COCO_CLASSES[box.type] : "unknown";
+                oss << std::fixed << std::setprecision(2) << "[" << box.type << "] " << classname << " "
+                    << box.confidence << "/" << box.objectness << "/" << box.classscore;
                 painter.drawText(widgetX + 1, widgetY - 2, QString::fromStdString(oss.str()));
             }
         }
@@ -650,15 +736,19 @@ MainWindow::runInference(AVFrame *frame)
         // test end
 
         // 然后将像素转换成float格式，并填充灰边（保持长宽比）
+        // 输入格式：`(1, 3, H, W)` f32: the image resized with its aspect
+        //   ratio kept (bilinear) to fit `W × H`, placed at the top left, the rest
+        //   filled with 114. Channels are **BGR**, values 0–255, not normalized.
+        // 参考：https://docs.rs/visloc-objects/0.4.0/src/visloc_objects/yolox.rs.html
         size_t numPixels = m_inShape[2] * m_inShape[3];
         std::vector<float> inputData(m_inShape[0] * m_inShape[1] * numPixels);
         for ( int h = 0; h < m_inShape[2]; h++ ) {
             for ( int w = 0; w < m_inShape[3]; w++ ) {
                 if ( w < m_inferSwsSize.first && h < m_inferSwsSize.second ) {
                     uint8_t *bgra = buffer.get() + (width * 4) * h + (w * 4);
-                    inputData[numPixels*0 + m_inShape[3]*h + w] = static_cast<float>(bgra[0]);
-                    inputData[numPixels*1 + m_inShape[3]*h + w] = static_cast<float>(bgra[1]);
-                    inputData[numPixels*2 + m_inShape[3]*h + w] = static_cast<float>(bgra[2]);
+                    inputData[numPixels*0 + m_inShape[3]*h + w] = static_cast<float>(bgra[0]); // B 通道
+                    inputData[numPixels*1 + m_inShape[3]*h + w] = static_cast<float>(bgra[1]); // G 通道
+                    inputData[numPixels*2 + m_inShape[3]*h + w] = static_cast<float>(bgra[2]); // R 通道
                 } else {
                     inputData[numPixels*0 + m_inShape[3]*h + w] = 114.0f;
                     inputData[numPixels*1 + m_inShape[3]*h + w] = 114.0f;
@@ -749,7 +839,6 @@ MainWindow::runInference(AVFrame *frame)
                     }
                 }
                 float confidence = objectness * class_score_max;
-                //
                 if ( confidence < confThreshold )
                     continue;
                 float ix = (cx - w/2) / m_scale;
