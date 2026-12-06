@@ -322,7 +322,31 @@ MainWindow::MainWindow(QWidget *parent)
     m_playPauseButton->setVisible(false);
     connect(m_playPauseButton, &QPushButton::clicked, this, &MainWindow::onPlayPauseButtonClicked);
     m_layout->addWidget(m_playPauseButton);
-    
+
+    // 置信度阈值滑杆
+    QWidget *sliderWidget = new QWidget(m_centralWidget);
+    QHBoxLayout *sliderLayout = new QHBoxLayout(sliderWidget);
+    sliderWidget->setLayout(sliderLayout);
+
+    m_confidenceSlider = new QSlider(Qt::Horizontal, sliderWidget);
+    m_confidenceSlider->setMinimum(25);  // 0.25 * 100
+    m_confidenceSlider->setMaximum(81);  // 0.81 * 100
+    m_confidenceSlider->setValue(41);    // 默认 0.41
+    m_confidenceSlider->setMinimumWidth(200);
+    connect(m_confidenceSlider, &QSlider::valueChanged, this, &MainWindow::onConfidenceSliderChanged);
+
+    m_confidenceLabel = new QLabel("置信度：0.41", sliderWidget);
+    m_confidenceLabel->setMinimumWidth(80);
+
+    sliderLayout->addWidget(new QLabel("检测阈值:"));
+    sliderLayout->addWidget(m_confidenceSlider);
+    sliderLayout->addWidget(m_confidenceLabel);
+
+    m_layout->addWidget(sliderWidget);
+
+    // 初始化置信度阈值
+    m_confidenceThreshold = 0.41f;
+
     // 视频显示区域
     m_videoWidget = new VideoWidget(m_centralWidget);
     m_layout->addWidget(m_videoWidget, 1);
@@ -642,6 +666,11 @@ void MainWindow::onPlayPauseButtonClicked() {
     }
 }
 
+void MainWindow::onConfidenceSliderChanged(int value) {
+    m_confidenceThreshold = value / 100.0f;
+    m_confidenceLabel->setText(QString("置信度：%1").arg(m_confidenceThreshold, 0, 'f', 2));
+}
+
 void MainWindow::onFrameTimer() {
     if (!m_isPlaying || m_isPaused) {
         return;
@@ -654,7 +683,7 @@ void MainWindow::onFrameTimer() {
             m_videoWidget->setImage(image);
 
             // 调用 ONNX Runtime 进行目标检测推理
-            auto detections = runInference(frame);
+            auto detections = runInference(frame, m_confidenceThreshold);
             m_videoWidget->setDetectionBoxes(detections);
 
             // 更新状态标签显示检测结果
@@ -703,7 +732,7 @@ inline float sigmoid(float x) noexcept {
 
 // ONNX Runtime 目标检测推理 - 将图像预处理并运行推理，返回后处理后的边界框
 std::vector<Target>
-MainWindow::runInference(AVFrame *frame)
+MainWindow::runInference(AVFrame *frame, float confThreshold)
 {
     if ( !m_isModelLoaded ) {
         return {};
@@ -781,7 +810,6 @@ MainWindow::runInference(AVFrame *frame)
 
         // 解析输出张量获取检测结果
         std::vector<Target> boxes;
-        float confThreshold = 0.45f;
         if ( output_tensors.empty() ) {
             qWarning() << "Ort::Session::Run return empty result!";
             return {};

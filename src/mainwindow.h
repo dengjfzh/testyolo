@@ -9,6 +9,7 @@
 #include <QWidget>
 #include <QTimer>
 #include <QImage>
+#include <QSlider>
 #include <onnxruntime_cxx_api.h>
 
 // C++ 标准库
@@ -69,13 +70,14 @@ private slots:
     void onOpenButtonClicked();
     void onPlayPauseButtonClicked();
     void onFrameTimer();
+    void onConfidenceSliderChanged(int value);
 
 private:
     bool openFile(const QString &path);
     void closeFile();
     AVFrame *decodeFrame();
     QImage frameToImage(const AVFrame *frame);
-    std::vector<Target> runInference(AVFrame *frame);
+    std::vector<Target> runInference(AVFrame *frame, float confThreshold);
 
     QWidget *m_centralWidget;
     QVBoxLayout *m_layout;
@@ -88,6 +90,11 @@ private:
     QPushButton *m_playPauseButton;
     VideoWidget *m_videoWidget;
     QLabel *m_statusLabel;
+
+    // 置信度阈值滑杆
+    QSlider *m_confidenceSlider;
+    QLabel *m_confidenceLabel;
+    float m_confidenceThreshold;
     
     // FFmpeg 上下文
     AVFormatContext *m_formatContext;
