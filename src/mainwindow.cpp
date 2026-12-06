@@ -9,6 +9,67 @@
 #include <chrono>
 #include <cmath>
 
+
+// NMS
+inline float iou(const Target& a, const Target& b)
+{
+    const float xx1 = std::max(a.x, b.x);
+    const float yy1 = std::max(a.y, b.y);
+    const float xx2 = std::min(a.x + a.w, b.x + b.w);
+    const float yy2 = std::min(a.y + a.h, b.y + b.h);
+
+    const float w = std::max(0.f, xx2 - xx1);
+    const float h = std::max(0.f, yy2 - yy1);
+    const float inter = w * h;
+
+    const float area_a = a.w * a.h;
+    const float area_b = b.w * b.h;
+    const float uni    = area_a + area_b - inter;
+
+    return (uni > 0.f) ? (inter / uni) : 0.f;
+}
+
+std::vector<Target> nms(std::vector<Target> targets, float iou_thresh)
+{
+    // 按 score 降序排序
+    std::sort(targets.begin(), targets.end(),
+              [](const Target& a, const Target& b) { return a.confidence > b.confidence; });
+
+    std::vector<Target>  keep;
+    std::vector<char> removed(targets.size(), 0);   // 抑制标记
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (removed[i]) continue;
+        keep.push_back(targets[i]);                 // 当前最高分保留
+
+        for (size_t j = i + 1; j < targets.size(); ++j) {
+            if (removed[j]) continue;
+            if (iou(targets[i], targets[j]) > iou_thresh)
+                removed[j] = 1;                   // 抑制
+        }
+    }
+    return keep;
+}
+
+std::vector<Target> multiclass_nms(const std::vector<Target>& targets,
+                                float iou_thresh,
+                                float score_thresh = 0.f)
+{
+    // 按类别分组（顺带过滤低分框）
+    std::map<int, std::vector<Target>> per_class;
+    for (const auto& b : targets) {
+        if (b.confidence >= score_thresh)
+            per_class[b.type].push_back(b);
+    }
+
+    std::vector<Target> result;
+    for (auto& kv : per_class) {
+        auto kept = nms(std::move(kv.second), iou_thresh);
+        result.insert(result.end(), kept.begin(), kept.end());
+    }
+    return result;
+}
+
 // VideoWidget 实现
 VideoWidget::VideoWidget(QWidget *parent) : QWidget(parent) {
     setMinimumSize(320, 240);
@@ -55,40 +116,56 @@ void VideoWidget::paintEvent(QPaintEvent *event) {
         QSize imageSize = m_image.size();
         
         // 计算缩放比例
-        double scale = std::min(static_cast<double>(widgetSize.width()) / imageSize.width(),
-                               static_cast<double>(widgetSize.height()) / imageSize.height());
+        float scale = std::min(static_cast<float>(widgetSize.width()) / imageSize.width(),
+                               static_cast<float>(widgetSize.height()) / imageSize.height());
         
-        int scaledWidth = static_cast<int>(imageSize.width() * scale);
-        int scaledHeight = static_cast<int>(imageSize.height() * scale);
+        float scaledWidth  = imageSize.width() * scale;
+        float scaledHeight = imageSize.height() * scale;
         
         // 计算居中位置
-        int x = (widgetSize.width() - scaledWidth) / 2;
-        int y = (widgetSize.height() - scaledHeight) / 2;
+        float x = (widgetSize.width() - scaledWidth) / 2;
+        float y = (widgetSize.height() - scaledHeight) / 2;
         
-        QRect targetRect(x, y, scaledWidth, scaledHeight);
-        painter.drawImage(targetRect, m_image.scaled(targetRect.size(),
-                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QRectF targetRect(x, y, scaledWidth, scaledHeight);
+        painter.drawImage(targetRect,
+                          m_image.scaled(targetRect.width(), targetRect.height(),
+                                         Qt::KeepAspectRatio, Qt::SmoothTransformation));
         
         // 绘制检测到的边界框（红色）
         if (!m_detectionBoxes.empty()) {
+            // 画NMS过滤之前的所有候选框
+            QPen pen_gray(QColor(128, 128, 128), 2, Qt::SolidLine);
+            painter.setPen(pen_gray);
+            std::vector<QRectF> rects;
+            rects.reserve(m_detectionBoxes.size());
+            for ( const auto &box : m_detectionBoxes ) {
+                float widgetX = x + (box.x * scale);
+                float widgetY = y + (box.y * scale);
+                float widgetW = box.w * scale;
+                float widgetH = box.h * scale;
+                QRectF boxRect(widgetX, widgetY, widgetW, widgetH);
+                rects.push_back(std::move(boxRect));
+            }
+            painter.drawRects(rects.data(), rects.size());
+
+            // NMS过滤
+            std::vector<Target> boxes = multiclass_nms(m_detectionBoxes, 0.45f);
             QPen pen(QColor(255, 0, 0), 2, Qt::SolidLine);
             painter.setPen(pen);
-
-            for (const auto &box : m_detectionBoxes) {
+            for (const auto &box : boxes) {
                 // 将检测框坐标从视频空间转换到 widget 空间
-                int widgetX = x + static_cast<int>(box.x * scale);
-                int widgetY = y + static_cast<int>(box.y * scale);
-                int widgetW = static_cast<int>(box.w * scale);
-                int widgetH = static_cast<int>(box.h * scale);
-                
-                QRect boxRect(widgetX, widgetY, widgetW, widgetH);
+                float widgetX = x + (box.x * scale);
+                float widgetY = y + (box.y * scale);
+                float widgetW = box.w * scale;
+                float widgetH = box.h * scale;
+                QRectF boxRect(widgetX, widgetY, widgetW, widgetH);
                 painter.setPen(pen);
                 painter.drawRect(boxRect);
 
                 // 绘制类别标签（白色背景）
                 painter.setPen(QColor(255, 255, 255));
                 std::ostringstream oss;
-                oss << "[" << box.type << "] " << box.confidence;
+                oss << std::fixed << std::setprecision(2) << "[" << box.type << "] " << box.confidence << "/" << box.objectness << "/" << box.classscore;
                 painter.drawText(widgetX + 1, widgetY - 2, QString::fromStdString(oss.str()));
             }
         }
@@ -675,17 +752,11 @@ MainWindow::runInference(AVFrame *frame)
                 //
                 if ( confidence < confThreshold )
                     continue;
-                int x1 = static_cast<int>((cx - w / 2.0f) / m_scale);
-                int y1 = static_cast<int>((cy - h / 2.0f) / m_scale);
-                int x2 = static_cast<int>((cx + w / 2.0f) / m_scale);
-                int y2 = static_cast<int>((cy + h / 2.0f) / m_scale);
-                x1 = qBound(0, x1, m_codecContext->width - 1);
-                y1 = qBound(0, y1, m_codecContext->height - 1);
-                x2 = qBound(x1, x2, m_codecContext->width -1);
-                y2 = qBound(y1, y2, m_codecContext->height - 1);
-                if ( x1 > x2 || y1 > y2 )
-                    continue;
-                boxes.emplace_back(Target{x1, y1, x2-x1, y2-y1, class_id, confidence});
+                float ix = (cx - w/2) / m_scale;
+                float iy = (cy - h/2) / m_scale;
+                float iw = w / m_scale;
+                float ih = h / m_scale;
+                boxes.emplace_back(Target{ix, iy, iw, ih, class_id, confidence, objectness, class_score_max});
             }
         }
         qDebug() << "检测到 " << boxes.size() << " 个物体";

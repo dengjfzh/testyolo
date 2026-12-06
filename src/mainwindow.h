@@ -29,9 +29,11 @@ extern "C" {
 }
 
 struct Target {
-    int x, y, w, h;
+    float x, y, w, h;
     int type;
     float confidence;
+    float objectness;
+    float classscore;
 };
 
 class VideoWidget : public QWidget {
