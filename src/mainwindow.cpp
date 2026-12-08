@@ -365,6 +365,24 @@ MainWindow::MainWindow(QWidget *parent)
     // 初始化 ONNX Runtime - 加载 YOLOX-S 目标检测模型
     m_isModelLoaded = false;
     try {
+
+        // test
+        auto providers = Ort::GetAvailableProviders();
+        qDebug() << "ONNX Runtime Providers:";
+        for ( const auto& ep : providers )
+            qDebug() << "    " << ep;
+        // test end
+
+        // test
+        auto ep_devices = m_env.GetEpDevices();
+        for (const auto& device : ep_devices) {
+            const char* ep_name = device.EpName();
+            // 获取设备类型（CPU, GPU, NPU等）
+            auto device_type = device.Device().Type(); 
+            qDebug() << "EP: " << (ep_name ? ep_name : "Unknown") << ", Device Type: " << static_cast<int>(device_type);
+        }
+        // test end
+        
         Ort::SessionOptions session_options;
         session_options.SetIntraOpNumThreads(4);
         std::string model_path = "yolox_s.onnx";
