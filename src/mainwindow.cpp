@@ -331,8 +331,8 @@ MainWindow::MainWindow(QWidget *parent)
     sliderWidget->setLayout(sliderLayout);
 
     m_confidenceSlider = new QSlider(Qt::Horizontal, sliderWidget);
-    m_confidenceSlider->setMinimum(25);  // 0.25 * 100
-    m_confidenceSlider->setMaximum(81);  // 0.81 * 100
+    m_confidenceSlider->setMinimum(0);  // 0.0 * 100
+    m_confidenceSlider->setMaximum(100);  // 1.0 * 100
     m_confidenceSlider->setValue(41);    // 默认 0.41
     m_confidenceSlider->setMinimumWidth(200);
     connect(m_confidenceSlider, &QSlider::valueChanged, this, &MainWindow::onConfidenceSliderChanged);
@@ -384,8 +384,20 @@ MainWindow::MainWindow(QWidget *parent)
         if ( ret != 0 ) continue;
         ret = m_net.load_model((path + bin_path).c_str());
         if ( ret != 0 ) continue;
+        const auto& inNames = m_net.input_names();
+        if ( inNames.empty() ) {
+            qDebug() << "模型没有有效的输入节点！";
+            continue;
+        }
+        m_inName = inNames[0];
+        const auto& outNames = m_net.output_names();
+        if ( outNames.empty() ) {
+            qDebug() << "模型没有有效的输出节点！";
+            continue;
+        }
+        m_outName = outNames[0];
+        qDebug() << "NCNN 模型加载成功。输入节点：" << m_inName << ", 输出节点：" << m_outName;
         m_isModelLoaded = true;
-        qDebug() << "NCNN 模型加载成功。";
         break;
     }
     if ( !m_isModelLoaded ) {
@@ -741,11 +753,29 @@ MainWindow::runInference(AVFrame *frame, float confThreshold)
         qWarning() << "call sws_scale failed! ret=" << ret;
         return {};
     }
+    // test
+    if ( false ) {
+        static int idx = 0;
+        std::ostringstream oss;
+        oss << "infersws_" << ++idx << ".bgra";
+        std::ofstream(oss.str(), std::ios::binary)
+                .write(reinterpret_cast<const char*>(buffer.get()), width*height*4);
+    }
+    // test end
 
     // 准备 NCNN 输入
     // YOLOX 期望 BGR 通道，像素值 0-255，不归一化
-    ncnn::Mat in = ncnn::Mat::from_pixels(buffer.get(), ncnn::Mat::PIXEL_BGR,
+    ncnn::Mat in = ncnn::Mat::from_pixels(buffer.get(), ncnn::Mat::PIXEL_BGRA,
                                            width, height);
+    // test
+    if ( false ) {
+        static int idx = 0;
+        std::ostringstream oss;
+        oss << "infersws_" << ++idx << ".f32";
+        std::ofstream(oss.str(), std::ios::binary)
+                .write(reinterpret_cast<const char*>(in.data), 3*width*height*sizeof(float));
+    }
+    // test end
 
     // 填充灰边到 640x640
     ncnn::Mat input_blob = ncnn::Mat(m_inputSize.first, m_inputSize.second, 3);
@@ -762,9 +792,20 @@ MainWindow::runInference(AVFrame *frame, float confThreshold)
         }
     }
 
+    // test
+    if ( false ) {
+        static int idx = 0;
+        std::ostringstream oss;
+        oss << "yolox_input_" << ++idx << ".f32";
+        std::ofstream(oss.str(), std::ios::binary)
+                .write(reinterpret_cast<const char*>(input_blob.data), 3*m_inputSize.first*m_inputSize.second*sizeof(float));
+    }
+    // test end
+    
+
     // 创建提取器
     ncnn::Extractor ex = m_net.create_extractor();
-    ret = ex.input("images", input_blob);  // "input" 是 NCNN 模型的输入节点名
+    ret = ex.input(m_inName.c_str(), input_blob);  // "input" 是 NCNN 模型的输入节点名
     if ( ret != 0 ) {
         qWarning() << "模型输入节点不正确！";
         return {};
@@ -772,7 +813,7 @@ MainWindow::runInference(AVFrame *frame, float confThreshold)
 
     // 运行推理
     ncnn::Mat out;
-    ret = ex.extract("output", out);  // "output" 是 NCNN 模型的输出节点名
+    ret = ex.extract(m_outName.c_str(), out);  // "output" 是 NCNN 模型的输出节点名
     if ( ret != 0 ) {
         qWarning() << "模型输出节点不正确！";
         return {};

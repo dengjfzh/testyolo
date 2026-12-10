@@ -120,6 +120,7 @@ private:
     bool m_isModelLoaded = false;
     double m_scale;
     std::pair<int, int> m_inputSize; // 模型输入尺寸 (W, H)
+    std::string m_inName, m_outName;
 #else
     bool m_isModelLoaded = false;
     double m_scale;
