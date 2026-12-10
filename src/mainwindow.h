@@ -10,7 +10,11 @@
 #include <QTimer>
 #include <QImage>
 #include <QSlider>
-#include <onnxruntime_cxx_api.h>
+
+#ifdef NCNN_AVAILABLE
+#include <ncnn/net.h>
+#include <ncnn/mat.h>
+#endif
 
 // C++ 标准库
 #include <vector>
@@ -95,14 +99,14 @@ private:
     QSlider *m_confidenceSlider;
     QLabel *m_confidenceLabel;
     float m_confidenceThreshold;
-    
+
     // FFmpeg 上下文
     AVFormatContext *m_formatContext;
     AVCodecContext *m_codecContext;
     SwsContext *m_swsContext, *m_inferSws;
     int m_videoStreamIndex;
     std::pair<int,int> m_inferSwsSize;
-    
+
     // 播放控制
     QTimer *m_frameTimer;
     bool m_isPlaying;
@@ -110,13 +114,17 @@ private:
     int64_t m_frameStartTime;
     int m_frameCount;
 
-    // ONNX Runtime 目标检测
-    Ort::Env m_env;
-    std::shared_ptr<Ort::Session> m_session;
+    // NCNN 目标检测
+#ifdef NCNN_AVAILABLE
+    ncnn::Net m_net;
     bool m_isModelLoaded = false;
     double m_scale;
-    std::vector<int64_t> m_inShape, m_outShape;
-    std::string m_inName, m_outName;
+    std::pair<int, int> m_inputSize; // 模型输入尺寸 (W, H)
+#else
+    bool m_isModelLoaded = false;
+    double m_scale;
+    std::pair<int, int> m_inputSize; // 模型输入尺寸 (W, H)
+#endif
 };
 
 #endif // MAINWINDOW_H
