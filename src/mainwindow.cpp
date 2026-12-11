@@ -97,6 +97,58 @@ static const std::vector<std::string> COCO_CLASSES = {
 };
 
 
+
+// 自定义层 YoloV5Focus
+#include <ncnn/layer.h> // 确保包含了必要的头文件
+
+// YOLOX uses the same focus module as YOLOv5
+class YoloV5Focus : public ncnn::Layer
+{
+public:
+    YoloV5Focus()
+    {
+        one_blob_only = true;
+    }
+
+    virtual int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const
+    {
+        int w = bottom_blob.w;
+        int h = bottom_blob.h;
+        int channels = bottom_blob.c;
+
+        int outw = w / 2;
+        int outh = h / 2;
+        int outc = channels * 4;
+
+        top_blob.create(outw, outh, outc, 4u, 1);
+        if (top_blob.empty())
+            return -100;
+
+        #pragma omp parallel for num_threads(opt.num_threads)
+        for (int p = 0; p < outc; p++)
+        {
+            const float* ptr = bottom_blob.channel(p % channels).row((p / channels) % 2) + ((p / channels) / 2);
+            float* outptr = top_blob.channel(p);
+
+            for (int i = 0; i < outh; i++)
+            {
+                for (int j = 0; j < outw; j++)
+                {
+                    *outptr = *ptr;
+                    outptr += 1;
+                    ptr += 2;
+                }
+                ptr += w * 2 - outw * 2;
+            }
+        }
+
+        return 0;
+    }
+};
+
+DEFINE_LAYER_CREATOR(YoloV5Focus)
+
+
 // NMS
 inline float iou(const Target& a, const Target& b)
 {
@@ -369,6 +421,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_inputSize = {640, 640}; // 默认 YOLOX 输入尺寸
     
 #ifdef NCNN_AVAILABLE
+    // 注册自定义层
+    m_net.register_custom_layer("YoloV5Focus", YoloV5Focus_layer_creator);
     // 尝试加载 NCNN 模型文件 (.param 和 .bin)
     const std::string param_path = "yolox_s.ncnn.param";
     const std::string bin_path = "yolox_s.ncnn.bin";
